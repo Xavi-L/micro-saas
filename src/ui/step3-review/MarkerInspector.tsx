@@ -57,9 +57,18 @@ export function MarkerInspector({
 
   const [viewRotation, setViewRotation] = useState(0);
   const [zoom, setZoom] = useState(1);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    photoId: string;
+    url: string;
+  } | null>(null);
+
+  // Never render a previous marker's URL during the transition frame: the URL is
+  // only used when it belongs to the marker currently on screen.
+  const previewUrl =
+    markerPhoto && previewState?.photoId === markerPhoto.id ? previewState.url : null;
 
   const zoomAreaRef = useRef<HTMLDivElement | null>(null);
+  const previewImgRef = useRef<HTMLImageElement | null>(null);
 
   // Reset the local reading view whenever a different marker is shown.
   useEffect(() => {
@@ -67,16 +76,26 @@ export function MarkerInspector({
     setZoom(1);
   }, [markerPhoto?.id]);
 
-  // On-demand HD preview; revoke as soon as the id changes or on unmount.
+  // On-demand HD preview. The URL is revoked 250ms after the marker changes or
+  // the panel unmounts: revoking synchronously can race Chromium's async <img>
+  // decoder still opening the blob during rapid Enter navigation, which surfaces
+  // as `net::ERR_FILE_NOT_FOUND`. Deferring guarantees every URL is released
+  // within 250ms without ever revoking a blob that is still being decoded.
   useEffect(() => {
     if (!markerPhoto) {
-      setPreviewUrl(null);
+      setPreviewState(null);
       return;
     }
     const preview = createPreviewObjectUrl(markerPhoto.id);
-    setPreviewUrl(preview?.url ?? null);
+    setPreviewState(
+      preview ? { photoId: markerPhoto.id, url: preview.url } : null,
+    );
     return () => {
-      preview?.revoke();
+      // React reuses the same <img> node across marker changes, so detach its
+      // source before revoking the blob.
+      const image = previewImgRef.current;
+      if (image) image.removeAttribute('src');
+      window.setTimeout(() => preview?.revoke(), 250);
     };
   }, [markerPhoto?.id]);
 
@@ -166,6 +185,7 @@ export function MarkerInspector({
             >
               {previewUrl ? (
                 <img
+                  ref={previewImgRef}
                   src={previewUrl}
                   alt={`Marker reference: ${markerPhoto.originalName}`}
                   draggable={false}

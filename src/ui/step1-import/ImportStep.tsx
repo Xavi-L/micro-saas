@@ -7,6 +7,25 @@ import { RecoveryBanner } from './RecoveryBanner';
 import { SkuListPanel } from './SkuListPanel';
 import { SortToggle } from './SortToggle';
 
+const GUIDE_STEPS = [
+  {
+    title: 'Import',
+    description: 'Drop a camera/Drive folder or try the 240-photo sample',
+  },
+  {
+    title: 'Split & Mark',
+    description: 'Press M on each mailer-bag marker photo',
+  },
+  {
+    title: 'Review SKUs',
+    description: 'Type SKUs while viewing each marker; pick Cover & 3:4 pad',
+  },
+  {
+    title: 'Export ZIP',
+    description: 'Zero-error SKU folders + manifest & mapping CSVs',
+  },
+] as const;
+
 /**
  * Step 1 workspace: import JPG/PNG photos, validate the selection, pick a sort
  * order and optionally preload the SKU list before moving to Split & Mark
@@ -42,6 +61,35 @@ export function ImportStep() {
           </header>
 
           <Dropzone />
+
+          {photoCount === 0 && (
+            <section
+              aria-label="Quick start guide"
+              className="rounded-xl border border-neutral-200 bg-white p-4"
+            >
+              <p className="mb-3 text-[11px] font-semibold uppercase tracking-wide text-neutral-500">
+                How it works
+              </p>
+              <ol className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                {GUIDE_STEPS.map((step, index) => (
+                  <li key={step.title} className="flex min-w-0 gap-2.5">
+                    <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-neutral-900 text-[11px] font-bold text-white">
+                      {index + 1}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-neutral-900">
+                        {step.title}
+                      </p>
+                      <p className="mt-0.5 text-xs leading-snug text-neutral-500">
+                        {step.description}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+
           <ImportSummary />
           <SortToggle />
 

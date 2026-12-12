@@ -61,23 +61,38 @@ export function AspectPreview({ group, photo, exportConfig, onZoom }: AspectPrev
     let preview: { url: string; revoke: () => void } | null = null;
     setImageUrl(null);
 
-    void thumbnailPool.requestThumbnail(photo.id, 'high').then(
-      (entry) => {
-        if (cancelled) return;
-        setImageUrl(entry.url);
-        const store = useBatchStore.getState();
-        const current = store.photosById[photo.id];
-        if (current && current.naturalWidth === null) {
-          store.updatePhotoDimensions(photo.id, entry.naturalWidth, entry.naturalHeight);
-        }
-      },
-      () => {
-        if (cancelled) return;
-        // Thumbnail generation failed: fall back to a temporary HD ObjectURL.
-        preview = createPreviewObjectUrl(photo.id);
-        if (preview) setImageUrl(preview.url);
-      },
-    );
+    // A queued thumbnail request is shared by every consumer of the photo, so
+    // another component unmounting (the item grid) can cancel it and reject
+    // this promise even though the preview still needs the image. Treat that
+    // cancellation as transient and retry; only a real generation failure
+    // should fall back to a full-resolution ObjectURL. Retrying is bounded so
+    // a permanently failing thumbnail cannot loop forever.
+    const MAX_CANCEL_RETRIES = 3;
+    const load = (attempt: number): void => {
+      void thumbnailPool.requestThumbnail(photo.id, 'high').then(
+        (entry) => {
+          if (cancelled) return;
+          setImageUrl(entry.url);
+          const store = useBatchStore.getState();
+          const current = store.photosById[photo.id];
+          if (current && current.naturalWidth === null) {
+            store.updatePhotoDimensions(photo.id, entry.naturalWidth, entry.naturalHeight);
+          }
+        },
+        (caught: unknown) => {
+          if (cancelled) return;
+          const message = caught instanceof Error ? caught.message : String(caught);
+          if (attempt < MAX_CANCEL_RETRIES && /cancel/i.test(message)) {
+            load(attempt + 1);
+            return;
+          }
+          // Thumbnail generation failed: fall back to a temporary HD ObjectURL.
+          preview = createPreviewObjectUrl(photo.id);
+          if (preview) setImageUrl(preview.url);
+        },
+      );
+    };
+    load(0);
 
     return () => {
       cancelled = true;
