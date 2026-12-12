@@ -114,6 +114,7 @@ export interface BatchActions {
   switchSplitMode: (newMode: SplitMode) => void;
 
   setGroupSku: (groupId: string, sku: string) => void;
+  restoreGroupDiscardedPhotos: (groupId: string) => void;
   applySkuList: (skus: string[], mode: SkuApplyMode) => void;
   setBatchExportConfig: (partial: Partial<BatchExportConfig>) => void;
   setGroupAspectOverride: (
@@ -160,6 +161,12 @@ const MISSING_BLOB_WARNING =
 
 /** Monotonic token used to ignore warnings from a superseded import. */
 let importToken = 0;
+
+/**
+ * Tracks the group whose SKU input is currently being typed into so consecutive
+ * keystrokes collapse into a single undo entry. Any discrete action resets it.
+ */
+let lastCoalescedSkuGroupId: string | null = null;
 
 export function createInitialBatchData(): BatchData {
   return {
@@ -307,6 +314,7 @@ export const useBatchStore = create<BatchState>()(
       mutate: (grouping: GroupingState) => GroupingMutationOutcome,
       options?: { toastOnDemotedMarker?: string },
     ): void => {
+      lastCoalescedSkuGroupId = null;
       const before = get();
       const grouping: GroupingState = {
         photosById: before.photosById,
@@ -350,6 +358,7 @@ export const useBatchStore = create<BatchState>()(
       ...createInitialBatchData(),
 
       importBatch: (result, options) => {
+        lastCoalescedSkuGroupId = null;
         importToken += 1;
         const token = importToken;
 
@@ -424,6 +433,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       changeSortMode: (newMode) => {
+        lastCoalescedSkuGroupId = null;
         const before = get();
         if (before.sortMode === newMode) return;
 
@@ -527,6 +537,39 @@ export const useBatchStore = create<BatchState>()(
       removeEmptyGroup: (groupId) =>
         commitGroupingChange((grouping) => removeEmptyGroup(grouping, groupId)),
 
+      restoreGroupDiscardedPhotos: (groupId) => {
+        const before = get();
+        const group = before.groups.find((candidate) => candidate.id === groupId);
+        if (!group) return;
+
+        const discardedIds = group.photoIds.filter(
+          (id) => before.photosById[id]?.role === 'discarded',
+        );
+        if (discardedIds.length === 0) return;
+
+        const history = pushHistory(before);
+        const photosById: Record<string, PhotoAsset> = { ...before.photosById };
+        for (const id of discardedIds) {
+          photosById[id] = { ...photosById[id], role: 'active' };
+        }
+        const firstActiveId =
+          group.photoIds.find((id) => photosById[id]?.role === 'active') ?? null;
+        const groups = before.groups.map((candidate) =>
+          candidate.id === groupId
+            ? { ...candidate, coverPhotoId: firstActiveId }
+            : candidate,
+        );
+
+        lastCoalescedSkuGroupId = null;
+        set((state) => {
+          state.past = history.past;
+          state.future = history.future;
+          state.photosById = photosById;
+          state.groups = groups;
+        });
+        persist();
+      },
+
       switchSplitMode: (newMode) =>
         commitGroupingChange((grouping) => ({ state: switchSplitMode(grouping, newMode) })),
 
@@ -535,19 +578,27 @@ export const useBatchStore = create<BatchState>()(
         const existing = before.groups.find((group) => group.id === groupId);
         if (!existing || existing.sku === sku) return;
 
-        const history = pushHistory(before);
+        // Consecutive keystrokes in the same group's SKU field share one undo
+        // entry; switching groups (or any discrete action resetting the tracker)
+        // starts a fresh history entry.
+        const isNewCoalescedGroup = lastCoalescedSkuGroupId !== groupId;
+        lastCoalescedSkuGroupId = groupId;
+        const history = isNewCoalescedGroup ? pushHistory(before) : null;
+
         const groups = before.groups.map((group) =>
           group.id === groupId ? { ...group, sku } : group,
         );
         set((state) => {
-          state.past = history.past;
-          state.future = history.future;
+          if (history) state.past = history.past;
+          // A live SKU edit invalidates redo even when it coalesces.
+          state.future = [];
           state.groups = groups;
         });
         persist();
       },
 
       applySkuList: (skus, mode) => {
+        lastCoalescedSkuGroupId = null;
         const before = get();
         if (before.groups.length === 0) return;
 
@@ -562,6 +613,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       setBatchExportConfig: (partial) => {
+        lastCoalescedSkuGroupId = null;
         const before = get();
         if (Object.keys(partial).length === 0) return;
 
@@ -576,6 +628,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       setGroupAspectOverride: (groupId, aspect, scope) => {
+        lastCoalescedSkuGroupId = null;
         const before = get();
         if (!before.groups.some((group) => group.id === groupId)) return;
 
@@ -653,6 +706,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       undo: () => {
+        lastCoalescedSkuGroupId = null;
         const before = get();
         if (before.past.length === 0) return;
 
@@ -683,6 +737,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       redo: () => {
+        lastCoalescedSkuGroupId = null;
         const before = get();
         if (before.future.length === 0) return;
 
@@ -719,6 +774,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       resumeSavedSession: async () => {
+        lastCoalescedSkuGroupId = null;
         importToken += 1;
         set((state) => {
           state.isHydratingSession = true;
@@ -773,6 +829,7 @@ export const useBatchStore = create<BatchState>()(
       },
 
       resetBatch: () => {
+        lastCoalescedSkuGroupId = null;
         importToken += 1;
         thumbnailPool.revokeAll();
         clearPhotoBlobs();

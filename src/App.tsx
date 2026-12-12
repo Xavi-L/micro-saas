@@ -7,6 +7,7 @@ import { StatusBar } from './ui/layout/StatusBar';
 import { TopBar } from './ui/layout/TopBar';
 import { ImportStep } from './ui/step1-import/ImportStep';
 import { SplitStep } from './ui/step2-split/SplitStep';
+import { ReviewStep } from './ui/step3-review/ReviewStep';
 
 interface PlaceholderCardProps {
   stepLabel: string;
@@ -29,7 +30,7 @@ function PlaceholderCard({ stepLabel, summary, message, onBack }: PlaceholderCar
           onClick={onBack}
           className="mt-5 inline-flex items-center gap-1.5 rounded-md border border-neutral-300 bg-white px-3 py-1.5 text-sm font-semibold text-neutral-800 transition-colors hover:bg-neutral-100"
         >
-          ← Back to Split &amp; Mark
+          ← Back to Review SKUs
         </button>
       </div>
     </div>
@@ -38,8 +39,6 @@ function PlaceholderCard({ stepLabel, summary, message, onBack }: PlaceholderCar
 
 export default function App() {
   const activeStep = useBatchStore((state) => state.activeStep);
-  const photoCount = useBatchStore((state) => Object.keys(state.photosById).length);
-  const itemCount = useBatchStore((state) => state.groups.length);
   const setActiveStep = useBatchStore((state) => state.setActiveStep);
 
   useEffect(() => {
@@ -52,7 +51,7 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, []);
 
-  const isSplit = activeStep === 'split';
+  const isViewportLocked = activeStep === 'split' || activeStep === 'review';
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-neutral-50 text-neutral-900">
@@ -60,7 +59,7 @@ export default function App() {
 
       <main
         className={
-          isSplit
+          isViewportLocked
             ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
             : 'min-h-0 flex-1 overflow-y-auto'
         }
@@ -69,21 +68,14 @@ export default function App() {
 
         {activeStep === 'split' && <SplitStep />}
 
-        {activeStep === 'review' && (
-          <PlaceholderCard
-            stepLabel="Review SKUs"
-            summary={`${itemCount} items · ${photoCount} photos`}
-            message="Step 3 (One-Screen SKU Review) is scheduled for Milestone M3."
-            onBack={() => setActiveStep('split')}
-          />
-        )}
+        {activeStep === 'review' && <ReviewStep />}
 
         {activeStep === 'export' && (
           <PlaceholderCard
             stepLabel="Export"
             summary={null}
             message="Step 4 (Integrity Audit & ZIP Export) is scheduled for Milestone M4."
-            onBack={() => setActiveStep('split')}
+            onBack={() => setActiveStep('review')}
           />
         )}
       </main>
