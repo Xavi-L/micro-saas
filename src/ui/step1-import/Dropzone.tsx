@@ -5,7 +5,14 @@ import {
   type DragEvent,
   type InputHTMLAttributes,
 } from 'react';
-import { FolderOpen, Image, LoaderCircle, ScanLine, Upload } from 'lucide-react';
+import {
+  FolderOpen,
+  Image,
+  LoaderCircle,
+  ScanLine,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
 
 import {
   ingestDataTransfer,
@@ -13,6 +20,10 @@ import {
   type IngestProgress,
   type IngestResult,
 } from '../../services/fileIngest';
+import {
+  generateSampleBatch,
+  SAMPLE_TOTAL_PHOTOS,
+} from '../../services/sampleGenerator';
 import { useBatchStore } from '../../store/useBatchStore';
 
 /**
@@ -40,6 +51,13 @@ export function Dropzone() {
   const [isDragOver, setDragOver] = useState(false);
   const [isScanning, setScanning] = useState(false);
   const [progress, setProgress] = useState<IngestProgress | null>(null);
+  const [isGeneratingSample, setGeneratingSample] = useState(false);
+  const [sampleProgress, setSampleProgress] = useState<{
+    generated: number;
+    total: number;
+  } | null>(null);
+
+  const isBusy = isScanning || isGeneratingSample;
 
   const handleResult = (result: IngestResult): void => {
     if (result.assets.length > 0) {
@@ -70,11 +88,27 @@ export function Dropzone() {
     }
   };
 
+  const handleLoadSample = async (): Promise<void> => {
+    if (isBusy) return;
+    setGeneratingSample(true);
+    setSampleProgress({ generated: 0, total: SAMPLE_TOTAL_PHOTOS });
+    try {
+      const result = await generateSampleBatch((next) => setSampleProgress(next));
+      // Land directly in Step 2 with the amber Sample Demo Data badge visible.
+      importBatch(result, { isSampleBatch: true, stayOnImport: false });
+    } catch {
+      setToast('Could not generate the sample batch. Please try again.');
+    } finally {
+      setGeneratingSample(false);
+      setSampleProgress(null);
+    }
+  };
+
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>): void => {
     // Copy the FileList first: resetting the input immediately empties `files`.
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
-    if (files.length === 0 || isScanning) return;
+    if (files.length === 0 || isBusy) return;
     void runIngest(files.length, () => ingestFiles(files, setProgress));
   };
 
@@ -99,7 +133,7 @@ export function Dropzone() {
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragOver(false);
-    if (isScanning) return;
+    if (isBusy) return;
 
     const dataTransfer = event.dataTransfer;
     const droppedFileCount = dataTransfer.files?.length ?? 0;
@@ -128,6 +162,13 @@ export function Dropzone() {
     total > 0
       ? `Scanning photos & EXIF headers (${scanned} / ${total})...`
       : 'Scanning photos & EXIF headers...';
+
+  const sampleTotal = sampleProgress?.total ?? SAMPLE_TOTAL_PHOTOS;
+  const sampleGenerated = sampleProgress?.generated ?? 0;
+  const samplePercent =
+    sampleTotal > 0
+      ? Math.min(100, Math.round((sampleGenerated / sampleTotal) * 100))
+      : 0;
 
   return (
     <section
@@ -159,7 +200,23 @@ export function Dropzone() {
         {...folderInputAttributes}
       />
 
-      {isScanning ? (
+      {isGeneratingSample ? (
+        <div className="mx-auto flex max-w-md flex-col items-center gap-3" aria-live="polite">
+          <LoaderCircle className="h-8 w-8 animate-spin text-amber-600" aria-hidden="true" />
+          <p className="text-sm font-medium text-neutral-800">
+            Generating sample demo batch ({sampleGenerated} / {sampleTotal})...
+          </p>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-200">
+            <div
+              className="h-full rounded-full bg-amber-500 transition-[width] duration-150"
+              style={{ width: `${samplePercent}%` }}
+            />
+          </div>
+          <p className="text-xs text-neutral-500">
+            Rendering synthetic photos locally. Nothing is uploaded.
+          </p>
+        </div>
+      ) : isScanning ? (
         <div className="mx-auto flex max-w-md flex-col items-center gap-3" aria-live="polite">
           <LoaderCircle className="h-8 w-8 animate-spin text-blue-600" aria-hidden="true" />
           <p className="text-sm font-medium text-neutral-800">{progressLabel}</p>
@@ -202,6 +259,18 @@ export function Dropzone() {
             >
               <FolderOpen className="h-4 w-4" aria-hidden="true" />
               Select Folder
+            </button>
+          </div>
+
+          <div className="mt-3">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void handleLoadSample()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              Load Sample Batch (20 SKUs · 240 Photos)
             </button>
           </div>
 

@@ -85,6 +85,8 @@ export type BatchData = BatchStateSnapshot & {
   gridDensity: GridDensity;
   isShortcutsOpen: boolean;
   selectedGroupId: string | null;
+  /** Monotonic token: a new value asks Step 3 to focus the active SKU input. */
+  focusSkuRequestSeq: number;
   hasManualSplitOrOrderChanges: boolean;
   pendingRecovery: SavedSessionSummary | null;
   isHydratingSession: boolean;
@@ -122,6 +124,11 @@ export interface BatchActions {
     aspect: AspectPreset | null,
     scope: AspectScope | null,
   ) => void;
+
+  /** Selects a group and jumps to Review, optionally requesting SKU-input focus. */
+  jumpToGroupInReview: (groupId: string, focusSku?: boolean) => void;
+  /** Stamps the real export completion time used by the benchmark summary. */
+  recordExportCompleted: (exportedAtMs?: number) => void;
 
   updatePhotoDimensions: (photoId: string, width: number, height: number) => void;
   setPhotoDecodeError: (photoId: string, error: string) => void;
@@ -189,6 +196,7 @@ export function createInitialBatchData(): BatchData {
     gridDensity: 'M',
     isShortcutsOpen: false,
     selectedGroupId: null,
+    focusSkuRequestSeq: 0,
     hasManualSplitOrOrderChanges: false,
     pendingRecovery: null,
     isHydratingSession: false,
@@ -396,6 +404,7 @@ export const useBatchStore = create<BatchState>()(
           state.focusedPhotoId = result.assets[0]?.id ?? null;
           state.zoomedPhotoId = null;
           state.selectedGroupId = grouping.groups[0]?.id ?? null;
+          state.focusSkuRequestSeq = 0;
           state.hasManualSplitOrOrderChanges = false;
           state.pendingRecovery = null;
           state.past = [];
@@ -646,6 +655,26 @@ export const useBatchStore = create<BatchState>()(
         persist();
       },
 
+      jumpToGroupInReview: (groupId, focusSku) => {
+        lastCoalescedSkuGroupId = null;
+        const before = get();
+        if (!before.groups.some((group) => group.id === groupId)) return;
+
+        set((state) => {
+          state.selectedGroupId = groupId;
+          state.activeStep = 'review';
+          if (focusSku) state.focusSkuRequestSeq += 1;
+        });
+        persist();
+      },
+
+      recordExportCompleted: (exportedAtMs) => {
+        set((state) => {
+          state.metrics.lastExportedAtMs = exportedAtMs ?? Date.now();
+        });
+        persist();
+      },
+
       updatePhotoDimensions: (photoId, width, height) => {
         set((state) => {
           const photo = state.photosById[photoId];
@@ -816,6 +845,7 @@ export const useBatchStore = create<BatchState>()(
           state.zoomedPhotoId = null;
           state.toastMessage = null;
           state.selectedGroupId = snapshot.groups[0]?.id ?? null;
+          state.focusSkuRequestSeq = 0;
           state.storageWarning =
             missingBlobIds.length > 0 ? MISSING_BLOB_WARNING : null;
         });

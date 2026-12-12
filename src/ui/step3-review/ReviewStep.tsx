@@ -25,6 +25,7 @@ export function ReviewStep() {
   const selectedGroupId = useBatchStore((state) => state.selectedGroupId);
   const activeStep = useBatchStore((state) => state.activeStep);
   const isShortcutsOpen = useBatchStore((state) => state.isShortcutsOpen);
+  const focusSkuRequestSeq = useBatchStore((state) => state.focusSkuRequestSeq);
 
   const setSelectedGroupId = useBatchStore((state) => state.setSelectedGroupId);
   const setCoverPhoto = useBatchStore((state) => state.setCoverPhoto);
@@ -72,6 +73,19 @@ export function ReviewStep() {
   }, [groups, selectedGroupId]);
 
   const activeGroupId = selectedGroup?.id ?? null;
+
+  // A jump from Step 4 (blocking issue fix) lands here and requests focus on the
+  // active item's SKU input. The animation frame lets the new group render first.
+  useEffect(() => {
+    if (focusSkuRequestSeq <= 0) return;
+    requestAnimationFrame(() => {
+      const node = skuInputRef.current;
+      if (node) {
+        node.focus();
+        node.select();
+      }
+    });
+  }, [focusSkuRequestSeq]);
 
   // Keep the selected photo valid and inside the active group at all times.
   useEffect(() => {
