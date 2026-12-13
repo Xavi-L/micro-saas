@@ -38,6 +38,16 @@ export interface BlobSaveResult {
   errorMessage?: string;
 }
 
+/**
+ * Portable blob encoding for WebKit private/ephemeral contexts, where storing a
+ * native `Blob`/`File` can reject with `UnknownError`. Storing raw bytes always
+ * works, so a failed native write falls back to this shape.
+ */
+interface StoredBlobRecord {
+  buffer: ArrayBuffer;
+  type: string;
+}
+
 interface PackSkuDB extends DBSchema {
   sessions: {
     key: string;
@@ -45,7 +55,7 @@ interface PackSkuDB extends DBSchema {
   };
   blobs: {
     key: string;
-    value: Blob;
+    value: Blob | StoredBlobRecord;
   };
 }
 
@@ -53,6 +63,7 @@ const DB_NAME = 'packsku_db_v1';
 const DB_VERSION = 1;
 const CURRENT_SESSION_KEY = 'current';
 const BLOB_CHUNK_SIZE = 16;
+const ARRAY_BUFFER_CHUNK_SIZE = 4;
 const DEFAULT_DEBOUNCE_MS = 400;
 
 let dbPromise: Promise<IDBPDatabase<PackSkuDB>> | null = null;
@@ -116,6 +127,33 @@ function describeError(error: unknown): string {
 }
 
 /**
+ * Reconstructs a `Blob` from either a native blob (Chrome/standard stores) or a
+ * portable `{ buffer, type }` record written by the WebKit fallback.
+ */
+function readStoredBlob(value: Blob | StoredBlobRecord): Blob {
+  if (value instanceof Blob) return value;
+  if (value.buffer instanceof ArrayBuffer || ArrayBuffer.isView(value.buffer)) {
+    return new Blob([value.buffer], { type: value.type || 'application/octet-stream' });
+  }
+  return new Blob([], { type: value.type || 'application/octet-stream' });
+}
+
+/**
+ * Awaits request promises together with the transaction's eagerly-created
+ * `done` promise. If a request rejects and aborts the transaction first, an
+ * `await Promise.all(requests)` followed by a separate `await transaction.done`
+ * would leave `done`'s rejection unobserved. Grouping them in one `Promise.all`
+ * (plus a defensive catch on `done`) guarantees zero unhandled rejections.
+ */
+async function awaitTransaction(
+  requests: ReadonlyArray<Promise<unknown>>,
+  done: Promise<unknown>,
+): Promise<void> {
+  done.catch(() => {});
+  await Promise.all([...requests, done]);
+}
+
+/**
  * Returns a lightweight summary for the recovery banner, or `null` when there is no
  * saved session, it holds zero photos, or IndexedDB is unavailable.
  */
@@ -166,9 +204,9 @@ export async function loadSavedSessionWithBlobs(): Promise<{
 
     const blobs = new Map<string, Blob>();
     const missingBlobIds: string[] = [];
-    for (const [photoId, blob] of storedBlobs) {
-      if (blob) {
-        blobs.set(photoId, blob);
+    for (const [photoId, stored] of storedBlobs) {
+      if (stored) {
+        blobs.set(photoId, readStoredBlob(stored));
       } else {
         missingBlobIds.push(photoId);
       }
@@ -230,9 +268,63 @@ export function cancelScheduledMetadataSave(): void {
   pendingMetadata = null;
 }
 
+type BufferWriteOutcome =
+  | { status: 'ok' | 'aborted'; savedCount: number }
+  | { status: 'error'; savedCount: number; error: unknown };
+
 /**
- * Writes source blobs in transactional chunks of 16. On quota exhaustion it stops
- * and reports the committed count without throwing.
+ * WebKit fallback writer: persists blobs as portable `{ buffer, type }` records
+ * in sub-chunks of 4 to bound peak memory. Each blob is converted via
+ * `arrayBuffer()` *before* opening the transaction so the transaction cannot
+ * auto-commit while we await conversion; the epoch is re-checked after each
+ * conversion so a concurrent clear wins instead of resurrecting blobs.
+ */
+async function writeBlobsAsArrayBuffers(
+  db: IDBPDatabase<PackSkuDB>,
+  entries: ReadonlyArray<[string, Blob]>,
+  epochAtStart: number,
+  savedCountAtStart: number,
+): Promise<BufferWriteOutcome> {
+  let savedCount = savedCountAtStart;
+
+  for (let start = 0; start < entries.length; start += ARRAY_BUFFER_CHUNK_SIZE) {
+    if (sessionEpoch !== epochAtStart) {
+      return { status: 'aborted', savedCount };
+    }
+    const chunk = entries.slice(start, start + ARRAY_BUFFER_CHUNK_SIZE);
+
+    try {
+      const records: Array<[string, StoredBlobRecord]> = [];
+      for (const [photoId, blob] of chunk) {
+        const buffer = await blob.arrayBuffer();
+        // A clear during conversion must win: stop before resurrecting blobs.
+        if (sessionEpoch !== epochAtStart) {
+          return { status: 'aborted', savedCount };
+        }
+        records.push([photoId, { buffer, type: blob.type }]);
+      }
+
+      const transaction = db.transaction('blobs', 'readwrite');
+      const store = transaction.objectStore('blobs');
+      await awaitTransaction(
+        records.map(([photoId, record]) => store.put(record, photoId)),
+        transaction.done,
+      );
+      savedCount += records.length;
+    } catch (error) {
+      return { status: 'error', savedCount, error };
+    }
+  }
+
+  return { status: 'ok', savedCount };
+}
+
+/**
+ * Writes source blobs in transactional chunks of 16. Native `Blob` writes are
+ * the fast path; if WebKit rejects them with a non-quota `UnknownError`, the
+ * failed chunk and all following chunks are retried as `{ buffer, type }`
+ * records. Quota exhaustion stops immediately (no ArrayBuffer retry). Reports
+ * the committed count without throwing.
  */
 export async function savePhotoBlobsBatch(
   entries: ReadonlyArray<[string, Blob]>,
@@ -268,6 +360,10 @@ export async function savePhotoBlobsBatch(
   }
 
   let savedCount = 0;
+  // Flipped on the first non-quota native Blob failure (e.g. WebKit private
+  // mode); stays on for the rest of the batch so we stop retrying Blob writes.
+  let useArrayBufferFallback = false;
+
   for (let start = 0; start < entries.length; start += BLOB_CHUNK_SIZE) {
     // The session was cleared while this batch was running: stop writing so we
     // never resurrect blobs for a batch the user already discarded.
@@ -275,19 +371,58 @@ export async function savePhotoBlobsBatch(
       return { ok: false, quotaExceeded: false, savedCount };
     }
     const chunk = entries.slice(start, start + BLOB_CHUNK_SIZE);
+
+    if (useArrayBufferFallback) {
+      const outcome = await writeBlobsAsArrayBuffers(db, chunk, epochAtStart, savedCount);
+      savedCount = outcome.savedCount;
+      if (outcome.status === 'aborted') {
+        return { ok: false, quotaExceeded: false, savedCount };
+      }
+      if (outcome.status === 'error') {
+        return {
+          ok: false,
+          quotaExceeded: isQuotaExceededError(outcome.error),
+          savedCount,
+          errorMessage: describeError(outcome.error),
+        };
+      }
+      continue;
+    }
+
     try {
       const transaction = db.transaction('blobs', 'readwrite');
       const store = transaction.objectStore('blobs');
-      await Promise.all(chunk.map(([photoId, blob]) => store.put(blob, photoId)));
-      await transaction.done;
+      await awaitTransaction(
+        chunk.map(([photoId, blob]) => store.put(blob, photoId)),
+        transaction.done,
+      );
       savedCount += chunk.length;
     } catch (error) {
-      return {
-        ok: false,
-        quotaExceeded: isQuotaExceededError(error),
-        savedCount,
-        errorMessage: describeError(error),
-      };
+      if (isQuotaExceededError(error)) {
+        // Out of space: an ArrayBuffer retry would fail the same way.
+        return {
+          ok: false,
+          quotaExceeded: true,
+          savedCount,
+          errorMessage: describeError(error),
+        };
+      }
+      // Non-quota native Blob rejection (WebKit private mode): retry this chunk
+      // and every following chunk as portable ArrayBuffer records.
+      useArrayBufferFallback = true;
+      const outcome = await writeBlobsAsArrayBuffers(db, chunk, epochAtStart, savedCount);
+      savedCount = outcome.savedCount;
+      if (outcome.status === 'aborted') {
+        return { ok: false, quotaExceeded: false, savedCount };
+      }
+      if (outcome.status === 'error') {
+        return {
+          ok: false,
+          quotaExceeded: isQuotaExceededError(outcome.error),
+          savedCount,
+          errorMessage: describeError(outcome.error),
+        };
+      }
     }
   }
 
@@ -304,11 +439,13 @@ export async function clearSavedSession(): Promise<void> {
     const db = await databasePromise;
 
     const transaction = db.transaction(['sessions', 'blobs'], 'readwrite');
-    await Promise.all([
-      transaction.objectStore('sessions').clear(),
-      transaction.objectStore('blobs').clear(),
-    ]);
-    await transaction.done;
+    await awaitTransaction(
+      [
+        transaction.objectStore('sessions').clear(),
+        transaction.objectStore('blobs').clear(),
+      ],
+      transaction.done,
+    );
   } catch {
     // Clearing is best-effort; a failure must not interrupt "New Batch".
   }
